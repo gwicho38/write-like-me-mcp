@@ -21,6 +21,7 @@ network edge is a bug, not a feature.
 | `src/write_like_me_mcp/extractors.py` | Extract text from TXT/MD/PDF/DOCX/HTML. |
 | `src/write_like_me_mcp/indexer.py` | SQLite FTS5 + BM25 excerpt index (`examples.db`). |
 | `src/write_like_me_mcp/watcher.py` | Debounced watchdog corpus-change rebuilds. |
+| `src/write_like_me_mcp/leader.py` | One leader per data dir: only it watches and rebuilds; other sessions follow. |
 | `src/write_like_me_mcp/server.py` | FastMCP server, lifespan, the 5 tools. |
 
 ## Code conventions

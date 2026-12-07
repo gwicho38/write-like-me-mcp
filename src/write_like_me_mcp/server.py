@@ -37,7 +37,6 @@ import json
 import logging
 import sys
 import threading
-import time
 from collections import Counter
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -64,6 +63,7 @@ from .indexer import ExcerptIndex
 from .model import StyleProfile
 from .prose_filter import is_prose
 from .style_analyzer import analyze_documents, analyze_text
+from .leader import LEADER_LOCK_FILENAME, Leadership
 from .watcher import WorkspaceWatcher
 
 # ---------------------------------------------------------------------------
@@ -110,6 +110,11 @@ EM_DASH_FREQUENT_THRESHOLD: float = 1.0
 _config: Optional[StyleConfig] = None
 _index: Optional[ExcerptIndex] = None
 _watcher: Optional[WorkspaceWatcher] = None
+#: Leader election for this data dir; only the leader watches and rebuilds.
+_leadership: Optional[Leadership] = None
+#: ``st_mtime_ns`` of the ``profile.json`` currently loaded in ``_profile``;
+#: a follower reloads when the leader writes a newer one.
+_profile_mtime_ns: Optional[int] = None
 _profile: Optional[StyleProfile] = None
 _build_task: Optional[asyncio.Task] = None
 
@@ -149,11 +154,9 @@ _extract_cache: dict[Path, tuple[int, int, str]] = {}
 #: redundantly re-walk and re-analyze the whole corpus on every corpus change.
 _REBUILD_LOCK_FILENAME: str = "build.lock"
 
-#: If ``profile.json`` was written less than this many seconds ago, treat a
-#: failed lock acquisition as "another process just finished building" rather
-#: than "building never happened" — safe to reuse its output instead of
-#: queuing behind the lock or redoing the work ourselves.
-_FRESH_REBUILD_STALENESS_SECONDS: float = 5.0
+#: How often, in seconds, a follower with no profile yet checks whether the
+#: leader has written one while a tool call waits for readiness.
+_FOLLOWER_POLL_SECONDS: float = 0.25
 
 
 # ---------------------------------------------------------------------------
@@ -239,21 +242,53 @@ def _extract_text_cached(path: Path) -> Optional[str]:
     return text
 
 
-def _profile_is_fresh(config: StyleConfig) -> bool:
-    """Whether ``profile.json`` was written within the last few seconds.
-
-    Args:
-        config: The resolved active-profile configuration.
-
-    Returns:
-        ``True`` if the file exists and its mtime is within
-        :data:`_FRESH_REBUILD_STALENESS_SECONDS` of now.
-    """
+def _remember_profile_mtime() -> None:
+    """Record the mtime of the ``profile.json`` now held in ``_profile``."""
+    global _profile_mtime_ns
+    if _config is None:
+        return
     try:
-        mtime = config.profile_path.stat().st_mtime
+        _profile_mtime_ns = _config.profile_path.stat().st_mtime_ns
     except OSError:
-        return False
-    return (time.time() - mtime) < _FRESH_REBUILD_STALENESS_SECONDS
+        _profile_mtime_ns = None
+
+
+def _refresh_profile_if_changed() -> None:
+    """Reload ``profile.json`` if another process wrote a newer one.
+
+    A follower never rebuilds; this cheap ``stat`` on each tool call is how it
+    picks up what the leader wrote.
+    """
+    global _profile
+    if _config is None:
+        return
+    try:
+        mtime_ns = _config.profile_path.stat().st_mtime_ns
+    except OSError:
+        return
+    if mtime_ns == _profile_mtime_ns:
+        return
+    loaded = StyleProfile.load(_config.profile_path)
+    if loaded is None:
+        return
+    _profile = loaded
+    _remember_profile_mtime()
+    _profile_ready.set()
+
+
+def _is_follower() -> bool:
+    """Whether another process leads this data dir (so this one never builds)."""
+    return _leadership is not None and not _leadership.is_leader
+
+
+def _acquire_build_lock_blocking(config: StyleConfig) -> Optional[IO[str]]:
+    """Wait until the build lock is free, then hold it (``None`` without fcntl)."""
+    if fcntl is None:  # pragma: no cover - exercised only on non-POSIX platforms
+        return None
+    config.profile_dir.mkdir(parents=True, exist_ok=True)
+    handle = open(config.profile_dir / _REBUILD_LOCK_FILENAME, "a+")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
 
 
 def _try_acquire_build_lock(config: StyleConfig) -> Optional[IO[str]]:
@@ -344,10 +379,22 @@ def _build_corpus_sync(force_reindex: bool = False) -> dict:
     # never write the index at once.
     with _build_thread_lock:
         lock_handle = _try_acquire_build_lock(config)
-        if lock_handle is None and _profile_is_fresh(config):
+        reloaded: Optional[StyleProfile] = None
+        if lock_handle is None and fcntl is not None:
+            # Another process is building. Never build alongside it, however
+            # long its build runs: reuse the profile on disk now, and pick up
+            # the builder's newer one later (_refresh_profile_if_changed). With
+            # nothing on disk yet, wait for that build to finish instead.
             reloaded = StyleProfile.load(config.profile_path)
+            if reloaded is None:
+                lock_handle = _acquire_build_lock_blocking(config)
+                reloaded = StyleProfile.load(config.profile_path)
+                if reloaded is not None:
+                    _release_build_lock(lock_handle)
+                    lock_handle = None
             if reloaded is not None:
                 _profile = reloaded
+                _remember_profile_mtime()
                 logger.info(
                     "Corpus build already in progress in another process; "
                     "reused its profile.json instead of rebuilding."
@@ -366,8 +413,6 @@ def _build_corpus_sync(force_reindex: bool = False) -> dict:
                     "median_sentence_length": reloaded.median_sentence_length,
                     "lexical_diversity": reloaded.lexical_diversity,
                 }
-            # Lock unavailable and nothing usable on disk yet (e.g. the very
-            # first build racing across sessions): fall through and build.
 
         try:
             files = _collect_corpus_files(config)
@@ -480,6 +525,7 @@ def _build_corpus_sync(force_reindex: bool = False) -> dict:
                     "generated_at": kept.metadata.get("generated_at"),
                 }
             profile.save(config.profile_path)
+            _remember_profile_mtime()
             _profile = profile
 
             # 2) (Re)build the excerpt index from the same admitted pairs.
@@ -535,8 +581,14 @@ async def _build_corpus_async(force_reindex: bool = False) -> dict:
 
 
 def _build_in_flight() -> bool:
-    """Whether a background corpus build is currently running."""
-    return _build_task is not None and not _build_task.done()
+    """Whether a corpus build is running here, or the leader still owes one.
+
+    A follower with no profile yet is waiting on the leader's first build, so
+    tools report "building" rather than "not built".
+    """
+    if _build_task is not None and not _build_task.done():
+        return True
+    return _is_follower() and _profile is None
 
 
 async def _await_ready() -> bool:
@@ -552,8 +604,19 @@ async def _await_ready() -> bool:
         building status). When nothing is building, returns whether the event is
         already set.
     """
+    _refresh_profile_if_changed()
     if _profile_ready.is_set():
         return True
+    if _is_follower():
+        # The leader builds; wait for its profile.json to appear.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + READINESS_TIMEOUT_SECONDS
+        while loop.time() < deadline:
+            await asyncio.sleep(_FOLLOWER_POLL_SECONDS)
+            _refresh_profile_if_changed()
+            if _profile_ready.is_set():
+                return True
+        return False
     if not _build_in_flight():
         # Nothing is building; don't block. The caller handles the resulting
         # state (e.g. not_built) based on whether a profile exists.
@@ -622,7 +685,7 @@ async def server_lifespan(mcp_server):
         ConfigError: Re-raised with a clear message if the configuration is
             missing or invalid.
     """
-    global _config, _index, _watcher, _build_task
+    global _config, _index, _watcher, _build_task, _leadership
 
     # Reset the readiness gate for this server instance.
     _profile_ready.clear()
@@ -650,13 +713,11 @@ async def server_lifespan(mcp_server):
         _profile = StyleProfile.load(_config.profile_path)
         if _profile is not None:
             logger.info("Loaded existing profile from %s", _config.profile_path.name)
+            _remember_profile_mtime()
             _profile_ready.set()
     except Exception:  # pragma: no cover - corrupt profile is non-fatal at startup
         logger.exception("Failed to load existing profile; will rebuild")
         _profile = None
-
-    # Background build so the stdio handshake is not blocked.
-    _build_task = asyncio.create_task(_build_corpus_async(force_reindex=False))
 
     # Debounced corpus-global watcher; the on_change closure re-runs the build.
     def _on_change() -> None:
@@ -667,8 +728,28 @@ async def server_lifespan(mcp_server):
         except Exception:  # pragma: no cover - never let a watch thread die
             logger.exception("Corpus rebuild failed")
 
-    _watcher = WorkspaceWatcher(_config, _on_change)
-    _watcher.start()
+    def _start_watcher() -> None:
+        global _watcher
+        assert _config is not None
+        _watcher = WorkspaceWatcher(_config, _on_change)
+        _watcher.start()
+
+    def _on_elected() -> None:
+        # Runs in the waiter thread after the previous leader exited. The
+        # corpus may have changed while nobody watched, so rebuild once.
+        _on_change()
+        _start_watcher()
+
+    # One leader per data dir: only it builds and watches. Every other session
+    # serves the leader's profile.json and waits (blocked, no CPU) to take over.
+    _leadership = Leadership(_config.profile_dir / LEADER_LOCK_FILENAME)
+    if _leadership.try_acquire():
+        # Background build so the stdio handshake is not blocked.
+        _build_task = asyncio.create_task(_build_corpus_async(force_reindex=False))
+        _start_watcher()
+    else:
+        logger.info("Another write-like-me server leads this data dir; following it")
+        _leadership.wait_in_background(_on_elected)
 
     try:
         yield {"config": _config, "index": _index, "watcher": _watcher}
@@ -679,6 +760,8 @@ async def server_lifespan(mcp_server):
                 await _build_task
             except asyncio.CancelledError:
                 pass
+        if _leadership is not None:
+            _leadership.release()
         if _watcher is not None:
             _watcher.stop()
         if _index is not None:
@@ -1169,6 +1252,11 @@ async def style_status(params: StatusInput) -> str:
 def _reset_state_for_tests() -> None:
     """Reset all module-level server state. Used by the test suite for isolation."""
     global _config, _index, _watcher, _profile, _build_task
+    global _leadership, _profile_mtime_ns
+    if _leadership is not None:
+        _leadership.release()
+    _leadership = None
+    _profile_mtime_ns = None
     if _watcher is not None:
         try:
             _watcher.stop()
