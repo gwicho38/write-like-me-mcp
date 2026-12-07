@@ -734,3 +734,115 @@ def test_mostly_cloud_only_corpus_keeps_fuller_profile(configured, monkeypatch):
     assert summary["status"] == "degraded"
     assert summary["doc_count"] == len(_CORPUS_DOCS)
     assert summary["skipped_cloud_only"] == len(_CORPUS_DOCS) - 1
+
+
+# ---------------------------------------------------------------------------
+# One leader per data dir: followers neither watch nor rebuild
+# ---------------------------------------------------------------------------
+
+
+def _hold_leader_lock(config):
+    """Simulate another server process that already leads this data dir."""
+    import fcntl
+
+    from write_like_me_mcp.leader import LEADER_LOCK_FILENAME
+
+    config.profile_dir.mkdir(parents=True, exist_ok=True)
+    handle = open(config.profile_dir / LEADER_LOCK_FILENAME, "a+")
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return handle
+
+
+def _drop_lock(handle) -> None:
+    import fcntl
+
+    fcntl.flock(handle, fcntl.LOCK_UN)
+    handle.close()
+
+
+@pytest.mark.asyncio
+async def test_follower_lifespan_starts_no_watcher_and_no_build(configured):
+    """A second session's server must not watch the corpus or rebuild it."""
+    external = _hold_leader_lock(configured)
+    try:
+        async with server.server_lifespan(server.mcp):
+            assert server._build_task is None
+            assert server._watcher is None or server._watcher.is_running is False
+    finally:
+        _drop_lock(external)
+
+
+@pytest.mark.asyncio
+async def test_leader_lifespan_watches_and_builds(configured):
+    async with server.server_lifespan(server.mcp):
+        assert server._build_task is not None
+        assert server._watcher is not None and server._watcher.is_running
+        await asyncio.wait_for(asyncio.shield(server._build_task), timeout=10.0)
+
+
+@pytest.mark.asyncio
+async def test_follower_takes_over_when_leader_exits(configured):
+    """When the leading session closes, a follower starts watching on its own."""
+    external = _hold_leader_lock(configured)
+    try:
+        async with server.server_lifespan(server.mcp):
+            assert server._watcher is None or server._watcher.is_running is False
+            _drop_lock(external)
+            external = None
+            for _ in range(100):
+                if server._watcher is not None and server._watcher.is_running:
+                    break
+                await asyncio.sleep(0.1)
+            assert server._watcher is not None and server._watcher.is_running
+    finally:
+        if external is not None:
+            _drop_lock(external)
+
+
+@pytest.mark.asyncio
+async def test_follower_picks_up_profile_written_by_leader(configured):
+    """A follower serves the leader's newest profile.json without rebuilding."""
+    server._build_corpus_sync(force_reindex=False)
+    await server._await_ready()
+    assert server._profile is not None
+
+    # The leader writes a newer profile.json.
+    newer = server.StyleProfile.load(configured.profile_path)
+    newer.metadata["generated_at"] = "written-by-leader"
+    newer.save(configured.profile_path)
+    import os
+
+    future = os.stat(configured.profile_path).st_mtime + 10
+    os.utime(configured.profile_path, (future, future))
+
+    assert await server._await_ready() is True
+    assert server._profile.metadata["generated_at"] == "written-by-leader"
+
+
+def test_build_reuses_older_profile_when_lock_held_elsewhere(configured, monkeypatch):
+    """A long build elsewhere must not make this process build too.
+
+    Regression: the old 5-second "fresh" window meant any build that ran longer
+    than 5 seconds let every other session fall through and rebuild in parallel.
+    """
+    import fcntl
+    import os
+
+    server._build_corpus_sync(force_reindex=False)
+    old = os.stat(configured.profile_path).st_mtime - 3600
+    os.utime(configured.profile_path, (old, old))
+
+    lock_path = configured.profile_dir / server._REBUILD_LOCK_FILENAME
+    external = open(lock_path, "a+")
+    fcntl.flock(external, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+
+        def _fail_if_called(path: Path):
+            raise AssertionError("must not rebuild while another process builds")
+
+        monkeypatch.setattr(server, "extract_text", _fail_if_called)
+        result = server._build_corpus_sync(force_reindex=False)
+        assert result["status"] == "reused_existing"
+    finally:
+        fcntl.flock(external, fcntl.LOCK_UN)
+        external.close()
