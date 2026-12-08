@@ -233,6 +233,20 @@ language:
 Tokenization is Unicode-aware, so accented words (`réunion`, `niño`) count as
 one whole token rather than being truncated at the first accent.
 
+### Punctuation counts prose only
+
+- Code is not counted: fenced blocks, front matter and inline code spans are
+  removed before punctuation is measured, and rates are per 1,000 prose words.
+- An em dash is a literal `—`, or a typed `--` set between two words
+  (`word--word`, `word -- word`). CLI flags (`--depth`), Markdown rules and
+  table separators (`---`, `|---|`) are not em dashes.
+- Below 3 em dashes per 1,000 words the style guide says the author rarely uses
+  them and tells the writer not to add any; `apply_style` tells a draft that
+  uses more to cut them.
+- Keep files written by AI agents (`CLAUDE.md`, agent memory or handoff notes,
+  agent-run logs) out of the corpus with `exclude`; they carry the agent's
+  punctuation, not yours.
+
 ## Available Tools
 
 Once configured, Claude gains access to these five tools:

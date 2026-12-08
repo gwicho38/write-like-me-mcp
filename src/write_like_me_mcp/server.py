@@ -62,7 +62,11 @@ from .extractors import extract_text
 from .indexer import ExcerptIndex
 from .model import StyleProfile
 from .prose_filter import is_prose
-from .style_analyzer import analyze_documents, analyze_text
+from .style_analyzer import (
+    EM_DASH_FREQUENT_THRESHOLD,
+    analyze_documents,
+    analyze_text,
+)
 from .leader import LEADER_LOCK_FILENAME, Leadership
 from .watcher import WorkspaceWatcher
 
@@ -99,8 +103,9 @@ READINESS_BUILDING: str = "building"
 SENTENCE_LENGTH_TOLERANCE_WORDS: float = 4.0
 #: Contraction-rate gap (per-1k words) below this is treated as "close enough".
 CONTRACTION_RATE_TOLERANCE: float = 2.0
-#: Em-dash rate (per-1k words) above this in the profile counts as "frequent".
-EM_DASH_FREQUENT_THRESHOLD: float = 1.0
+#: Em-dash rate gap (per-1k words) by which a draft may exceed the author
+#: before ``apply_style`` tells it to cut em dashes.
+EM_DASH_EXCESS_TOLERANCE: float = 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -778,7 +783,7 @@ mcp = FastMCP(
     instructions=(
         "This server knows how the *user* personally writes, learned from their "
         "own local document corpus. To make any prose you produce sound like the "
-        "user — emails, essays, posts, replies, documentation, messages — do the "
+        "user (emails, essays, posts, replies, documentation, messages), do the "
         "following BEFORE drafting:\n"
         "1. Call get_style_profile to load the user's voice (sentence rhythm, "
         "   vocabulary, contractions, punctuation habits, signature phrases, and a "
@@ -898,7 +903,7 @@ def _draft_observations(draft: StyleProfile, author: StyleProfile) -> list[str]:
         direction = "shorten" if d_sent > a_sent else "lengthen"
         observations.append(
             f"Your draft averages {d_sent:g} words/sentence; the author averages "
-            f"{a_sent:g} — {direction} your sentences."
+            f"{a_sent:g}. {direction.capitalize()} your sentences."
         )
 
     d_contr = draft.contraction_rate
@@ -906,25 +911,31 @@ def _draft_observations(draft: StyleProfile, author: StyleProfile) -> list[str]:
     if a_contr > d_contr + CONTRACTION_RATE_TOLERANCE:
         observations.append(
             f"Your draft uses few contractions ({d_contr:g}/1k words); the author "
-            f"contracts ~{a_contr:g}/1k — use more contractions for their voice."
+            f"contracts ~{a_contr:g}/1k. Use more contractions for their voice."
         )
     elif d_contr > a_contr + CONTRACTION_RATE_TOLERANCE:
         observations.append(
             f"Your draft uses many contractions ({d_contr:g}/1k words); the author "
-            f"uses ~{a_contr:g}/1k — use fewer for their voice."
+            f"uses ~{a_contr:g}/1k. Use fewer for their voice."
         )
 
     a_em = author.punctuation_per_1k.get("em_dash", 0.0)
     d_em = draft.punctuation_per_1k.get("em_dash", 0.0)
     if a_em >= EM_DASH_FREQUENT_THRESHOLD and d_em == 0.0:
         observations.append(
-            "Em-dashes are absent from your draft; the author uses them "
-            f"frequently (~{a_em:g}/1k words) — work some in."
+            "Em dashes are absent from your draft; the author uses them "
+            f"often (~{a_em:g}/1k words). Work some in."
+        )
+    elif a_em < EM_DASH_FREQUENT_THRESHOLD and d_em > a_em + EM_DASH_EXCESS_TOLERANCE:
+        observations.append(
+            f"Your draft uses em dashes (~{d_em:g}/1k words); the author rarely "
+            f"does (~{a_em:g}/1k). Cut them: use a comma, a period, a colon or "
+            "parentheses."
         )
 
     if author.passive_voice_rate < draft.passive_voice_rate:
         observations.append(
-            "Your draft uses more passive voice than the author — prefer the "
+            "Your draft uses more passive voice than the author. Prefer the "
             "active voice."
         )
 
@@ -932,8 +943,8 @@ def _draft_observations(draft: StyleProfile, author: StyleProfile) -> list[str]:
     d_first = draft.formality_markers.get("first_person_rate", 0.0)
     if a_first > 0 and d_first == 0.0:
         observations.append(
-            "The author writes in the first person; your draft does not — "
-            "consider first-person framing."
+            "The author writes in the first person; your draft does not. "
+            "Consider first-person framing."
         )
 
     if not observations:
@@ -1145,7 +1156,7 @@ async def apply_style(params: ApplyStyleInput) -> str:
     ):
         payload["metric_notes"] = (
             "draft_metrics.lexical_diversity is plain TTR (draft shorter than the "
-            "MATTR window); target_metrics.lexical_diversity is MATTR — do not "
+            "MATTR window); target_metrics.lexical_diversity is MATTR. Do not "
             "compare these two values directly."
         )
     return json.dumps(payload, indent=2, ensure_ascii=False)

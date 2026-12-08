@@ -193,7 +193,9 @@ def test_punctuation_counts_known_marks() -> None:
     """Punctuation per-1k is computed against an explicitly-counted text."""
     # 1000 words so the per-1k rate equals the raw count exactly.
     body = ("word " * 1000).strip()
-    text = body + " , ; ! ? -- ( )"
+    # The double hyphen sits between words, as a typed em dash does; a bare
+    # "--" next to other marks is markup or a flag and is not counted.
+    text = body + " , ; ! ? word -- word ( )"
     profile = style_analyzer.analyze_text(text, profile_name="punct", source_paths=[])
     p = profile.punctuation_per_1k
     # words: 1000 base + tokens for the symbols may or may not count as words;

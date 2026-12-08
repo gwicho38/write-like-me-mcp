@@ -39,7 +39,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .extractors import extract_text
+from .extractors import extract_text, strip_markdown_structure
 from .language import (
     DEFAULT_LANGUAGE,
     LANGUAGE_NAMES,
@@ -88,6 +88,11 @@ MEDIUM_SENTENCE_MAX_WORDS: int = 25
 SHORT_VOICE_MEDIAN_THRESHOLD: float = 12.0
 #: Median above which the style guide calls the voice "long, flowing".
 LONG_VOICE_MEDIAN_THRESHOLD: float = 25.0
+
+#: Em dashes per 1,000 prose words at or above which the author "uses them".
+#: Below it they are rare: one em dash per 1,000 words is about one every three
+#: pages, which no reader would call a habit. Shared with ``apply_style``.
+EM_DASH_FREQUENT_THRESHOLD: float = 3.0
 
 #: Be-verbs used by the passive-voice heuristic.
 BE_VERBS: frozenset[str] = frozenset(
@@ -201,10 +206,18 @@ _PARTICIPLE_RE = re.compile(r"^\w+(ed|en)$", re.IGNORECASE)
 #: Contraction detection: an apostrophe between letters (don't, we'll, it's).
 _CONTRACTION_RE = re.compile(r"\b[A-Za-z]+'[A-Za-z]+\b")
 
+#: Inline code span: one or more backticks, content on one line, the same
+#: number of backticks to close.
+_INLINE_CODE_RE = re.compile(r"(?P<ticks>`+)[^`\n].*?(?P=ticks)")
+
 #: Punctuation marks tracked for the per-1k rates. Order is deterministic.
-#: Em-dash matches a literal em-dash or a double hyphen "--".
+#: Em dash: a literal "—", or a typed double hyphen standing in for one, i.e.
+#: "--" set closed between two word characters ("word--word") or spaced on
+#: both sides ("word -- word"). Any other "--" is code or markup: a CLI flag
+#: ("--depth"), a Markdown rule or table separator ("---", "|---|"), or a
+#: front-matter fence.
 _PUNCTUATION_PATTERNS: tuple[tuple[str, str], ...] = (
-    ("em_dash", r"—|--"),
+    ("em_dash", r"—|(?<=\w)--(?=\w)|(?<=\w) -- (?=\w)"),
     ("semicolon", r";"),
     ("comma", r","),
     ("exclamation", r"!"),
@@ -316,12 +329,28 @@ def _lexical_diversity(tokens: list[str]) -> tuple[float, bool]:
     return round(mattr, 6), False
 
 
+def _strip_code(text: str) -> str:
+    """Return ``text`` without code: fenced blocks, front matter, inline spans.
+
+    Code is not prose: its semicolons, parentheses and ``--`` flags say nothing
+    about how the author punctuates sentences. Markdown files arrive with fences
+    already removed by the extractor; plain text, other formats and
+    ``apply_style`` drafts do not, so fences are removed here too.
+    """
+    return _INLINE_CODE_RE.sub(" ", strip_markdown_structure(text))
+
+
 def _punctuation_per_1k(text: str, total_words: int) -> dict:
-    """Return per-1k-word rates for the tracked punctuation marks."""
+    """Return per-1k-word rates for the tracked punctuation marks.
+
+    Marks inside code (fenced blocks, inline spans) are not counted, so
+    ``total_words`` should count prose words only (see :func:`_strip_code`).
+    """
+    prose = _strip_code(text)
     rates: dict[str, float] = {}
     denom = total_words if total_words > 0 else 1
     for name, pattern in _PUNCTUATION_PATTERNS:
-        count = len(re.findall(pattern, text))
+        count = len(re.findall(pattern, prose))
         rates[name] = round(count / denom * PER_1K, 4)
     return rates
 
@@ -483,6 +512,7 @@ def _build_style_guide(
     signature_phrases: list[dict],
     dominant_language: str = DEFAULT_LANGUAGE,
     languages: dict | None = None,
+    punctuation: dict | None = None,
 ) -> str:
     """Distill the metrics into deterministic Markdown prose (no LLM).
 
@@ -534,10 +564,10 @@ def _build_style_guide(
     lines.append("## Voice")
     if contraction_rate > 0:
         lines.append(
-            "Contractions are welcome — the voice is conversational."
+            "Contractions are welcome. The voice is conversational."
         )
     else:
-        lines.append("Avoid contractions — the voice is formal.")
+        lines.append("Avoid contractions. The voice is formal.")
     if passive_voice_rate > 0:
         lines.append(
             "Some passive constructions appear; prefer active voice but it is "
@@ -549,6 +579,23 @@ def _build_style_guide(
         lines.append("First-person voice is part of the author's style.")
     if formality_markers.get("hedging_rate", 0.0) > 0:
         lines.append("Light hedging language is characteristic.")
+    lines.append("")
+
+    # Punctuation. Writers (and language models) reach for em dashes by habit;
+    # say plainly whether the author does.
+    em_dash_rate = (punctuation or {}).get("em_dash", 0.0)
+    lines.append("## Punctuation")
+    if em_dash_rate >= EM_DASH_FREQUENT_THRESHOLD:
+        lines.append(
+            "Em dashes are part of the author's punctuation (about "
+            f"{em_dash_rate:g} per 1,000 words)."
+        )
+    else:
+        lines.append(
+            "The author rarely uses em dashes (about "
+            f"{em_dash_rate:g} per 1,000 words). Do not add em dashes; use a "
+            "comma, a period, a colon or parentheses instead."
+        )
     lines.append("")
 
     # Lexical diversity.
@@ -666,7 +713,8 @@ def _assemble_profile(
         sentence_word_counts
     )
     lexical_diversity, ttr_fallback = _lexical_diversity(all_tokens)
-    punctuation = _punctuation_per_1k(full_text, total_words)
+    prose_words = len(_tokenize_words(_strip_code(full_text)))
+    punctuation = _punctuation_per_1k(full_text, prose_words)
     dominant = languages.get(dominant_language)
     if dominant is not None:
         contraction_rate = dominant["contraction_rate"]
@@ -690,6 +738,7 @@ def _assemble_profile(
         signature_phrases=signature_phrases,
         dominant_language=dominant_language,
         languages=languages,
+        punctuation=punctuation,
     )
 
     metadata = {
