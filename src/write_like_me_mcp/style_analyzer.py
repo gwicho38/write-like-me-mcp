@@ -713,8 +713,11 @@ def _assemble_profile(
         sentence_word_counts
     )
     lexical_diversity, ttr_fallback = _lexical_diversity(all_tokens)
-    prose_words = len(_tokenize_words(_strip_code(full_text)))
-    punctuation = _punctuation_per_1k(full_text, prose_words)
+    # Strip code per document: an unclosed fence runs to the end of its own
+    # document, never into the next one.
+    prose_text = "\n\n".join(_strip_code(t) for t in per_doc_texts)
+    prose_words = len(_tokenize_words(prose_text))
+    punctuation = _punctuation_per_1k(prose_text, prose_words)
     dominant = languages.get(dominant_language)
     if dominant is not None:
         contraction_rate = dominant["contraction_rate"]

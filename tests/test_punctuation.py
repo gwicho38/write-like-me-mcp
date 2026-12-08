@@ -137,3 +137,16 @@ def test_apply_style_observations_contain_no_em_dashes() -> None:
     )
     for line in server._draft_observations(draft, author):
         assert "—" not in line
+
+
+def test_unclosed_fence_in_one_document_does_not_swallow_the_next() -> None:
+    """Code is stripped per document, so a stray fence stays in its own file.
+
+    On the joined corpus an unclosed fence in one ``.txt`` file ran to the end
+    of the whole corpus, dropping every later document from the denominator.
+    """
+    broken = "Notes on a lab.\n\n```\nint x = 1;\n"
+    prose = " ".join(["word"] * 999) + "; end."
+    profile = style_analyzer.analyze_documents([broken, prose], profile_name="t")
+    # 4 prose words in the first document + 1,000 in the second.
+    assert profile.punctuation_per_1k["semicolon"] == round(1 / 1004 * 1000, 4)

@@ -24,7 +24,7 @@ GITIGNORE_PATH = REPO_ROOT / ".gitignore"
 LICENSE_PATH = REPO_ROOT / "LICENSE"
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 
-EXPECTED_VERSION = "0.2.6"
+EXPECTED_VERSION = "0.2.7"
 EXPECTED_ENTRY_POINT = "write_like_me_mcp.server:main"
 EXPECTED_WHEEL_PACKAGE = "src/write_like_me_mcp"
 REQUIRED_GITIGNORE_PATTERNS = [
